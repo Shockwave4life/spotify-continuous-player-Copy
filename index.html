@@ -1,1 +1,421 @@
 
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Spotify Continuous Player</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    min-height: 100vh;
+    background: #080b09;
+    color: white;
+    font-family: Arial, sans-serif;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+}
+
+.player {
+    width: min(440px, 100%);
+    background: #151a17;
+    border: 1px solid #29352d;
+    border-radius: 20px;
+    padding: 30px;
+    text-align: center;
+}
+
+.logo {
+    color: #1ed760;
+    font-size: 30px;
+    font-weight: bold;
+}
+
+.subtitle { color: #9da9a0; }
+
+input {
+    width: 100%;
+    padding: 14px;
+    margin-top: 18px;
+    border-radius: 9px;
+    border: 1px solid #39443c;
+    background: #202822;
+    color: white;
+    font-size: 14px;
+}
+
+button {
+    width: 100%;
+    padding: 14px;
+    margin-top: 12px;
+    border: none;
+    border-radius: 30px;
+    background: #1ed760;
+    color: #071008;
+    font-weight: bold;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+button.secondary {
+    background: #303a33;
+    color: white;
+}
+
+button:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+
+.status {
+    margin-top: 22px;
+    color: #1ed760;
+    font-size: 14px;
+}
+
+.track {
+    margin-top: 18px;
+    color: #ccc;
+    font-size: 14px;
+    line-height: 1.6;
+}
+
+.small {
+    color: #778078;
+    font-size: 12px;
+    margin-top: 22px;
+    line-height: 1.5;
+}
+</style>
+</head>
+
+<body>
+<div class="player">
+    <div class="logo">Spotify</div>
+    <h2>Continuous Player</h2>
+    <p class="subtitle">Keep your playlists playing.</p>
+
+    <input id="playlist" placeholder="Paste your Spotify playlist link">
+
+    <button id="connect" onclick="login()">Connect Spotify</button>
+    <button onclick="startPlayer()">Start Continuous Playback</button>
+    <button class="secondary" onclick="stopPlayer()">Stop Player</button>
+
+    <div class="status" id="status">Not connected</div>
+    <div class="track" id="track">No music playing yet</div>
+
+    <p class="small">
+        Keep this page open while monitoring is active.
+        Spotify playback happens through your Spotify device.
+    </p>
+</div>
+
+<script>
+const CLIENT_ID = "7ebdc4756b9443878aa3a47f76458860";
+
+const REDIRECT_URI =
+    "https://shockwave4life.github.io/spotify-continuous-player-Copy/";
+
+const SCOPES =
+    "user-read-playback-state user-modify-playback-state";
+
+let accessToken = sessionStorage.getItem("spotify_access");
+let refreshToken = sessionStorage.getItem("spotify_refresh");
+let monitor = null;
+let deviceId = null;
+let playlistUri = null;
+
+const statusBox = document.getElementById("status");
+const trackBox = document.getElementById("track");
+
+function status(message) {
+    statusBox.textContent = message;
+}
+
+function encodeBase64(bytes) {
+    return btoa(String.fromCharCode(...bytes))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+}
+
+async function login() {
+    const verifier = encodeBase64(
+        crypto.getRandomValues(new Uint8Array(32))
+    );
+
+    sessionStorage.setItem("spotify_verifier", verifier);
+
+    const digest = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(verifier)
+    );
+
+    const challenge = encodeBase64(new Uint8Array(digest));
+
+    const params = new URLSearchParams({
+        client_id: CLIENT_ID,
+        response_type: "code",
+        redirect_uri: REDIRECT_URI,
+        scope: SCOPES,
+        code_challenge_method: "S256",
+        code_challenge: challenge
+    });
+
+    window.location.href =
+        "https://accounts.spotify.com/authorize?" + params;
+}
+
+async function exchangeCode() {
+    const params = new URLSearchParams(location.search);
+    const code = params.get("code");
+
+    if (!code) return;
+
+    const verifier = sessionStorage.getItem("spotify_verifier");
+
+    if (!verifier) {
+        status("Login expired. Please connect again.");
+        return;
+    }
+
+    status("Connecting to Spotify...");
+
+    const response = await fetch(
+        "https://accounts.spotify.com/api/token",
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: new URLSearchParams({
+                client_id: CLIENT_ID,
+                grant_type: "authorization_code",
+                code: code,
+                redirect_uri: REDIRECT_URI,
+                code_verifier: verifier
+            })
+        }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.error_description || "Spotify login failed");
+    }
+
+    saveTokens(data);
+
+    history.replaceState({}, document.title, REDIRECT_URI);
+    status("Connected to Spotify");
+}
+
+function saveTokens(data) {
+    accessToken = data.access_token;
+    sessionStorage.setItem("spotify_access", accessToken);
+
+    if (data.refresh_token) {
+        refreshToken = data.refresh_token;
+        sessionStorage.setItem("spotify_refresh", refreshToken);
+    }
+
+    if (data.expires_in) {
+        sessionStorage.setItem(
+            "spotify_expiry",
+            String(Date.now() + data.expires_in * 1000)
+        );
+    }
+}
+
+async function getToken() {
+    const expiry = Number(sessionStorage.getItem("spotify_expiry") || 0);
+
+    if (accessToken && Date.now() < expiry - 60000) {
+        return accessToken;
+    }
+
+    if (!refreshToken) {
+        if (accessToken) return accessToken;
+        throw new Error("Please connect Spotify first.");
+    }
+
+    const response = await fetch(
+        "https://accounts.spotify.com/api/token",
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: new URLSearchParams({
+                client_id: CLIENT_ID,
+                grant_type: "refresh_token",
+                refresh_token: refreshToken
+            })
+        }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error("Spotify session expired. Reconnect.");
+    }
+
+    saveTokens(data);
+    return accessToken;
+}
+
+async function api(path, method = "GET", body = null) {
+    const token = await getToken();
+
+    const response = await fetch(
+        "https://api.spotify.com/v1" + path,
+        {
+            method,
+            headers: {
+                Authorization: "Bearer " + token,
+                "Content-Type": "application/json"
+            },
+            body: body ? JSON.stringify(body) : undefined
+        }
+    );
+
+    if (response.status === 204) return null;
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+        throw new Error(
+            data.error?.message || "Spotify API error: " + response.status
+        );
+    }
+
+    return data;
+}
+
+function getPlaylist(value) {
+    const match = value.match(
+        /open\.spotify\.com\/playlist\/([a-zA-Z0-9]+)/
+    );
+
+    if (match) return "spotify:playlist:" + match[1];
+
+    if (/^[a-zA-Z0-9]+$/.test(value)) {
+        return "spotify:playlist:" + value;
+    }
+
+    throw new Error("Please enter a valid Spotify playlist link.");
+}
+
+async function playPlaylist() {
+    await api(
+        "/me/player/play?device_id=" + encodeURIComponent(deviceId),
+        "PUT",
+        { context_uri: playlistUri }
+    );
+}
+
+async function startPlayer() {
+    try {
+        if (!accessToken) {
+            status("Connect Spotify first.");
+            return;
+        }
+
+        playlistUri = getPlaylist(
+            document.getElementById("playlist").value.trim()
+        );
+
+        status("Finding your Spotify device...");
+
+        const result = await api("/me/player/devices");
+
+        if (!result.devices || result.devices.length === 0) {
+            throw new Error(
+                "No Spotify device found. Open Spotify on your Mac first."
+            );
+        }
+
+        const device =
+            result.devices.find(d => d.is_active) ||
+            result.devices.find(d => d.type === "Computer") ||
+            result.devices[0];
+
+        deviceId = device.id;
+
+        status("Starting playlist...");
+
+        await playPlaylist();
+
+        clearInterval(monitor);
+        monitor = setInterval(checkPlayback, 15000);
+
+        status("Playing — continuous monitoring active");
+        await checkPlayback();
+
+    } catch (error) {
+        status(error.message);
+    }
+}
+
+async function checkPlayback() {
+    try {
+        const state = await api("/me/player");
+
+        if (!state || !state.is_playing) {
+            await playPlaylist();
+            status("Playback restarted");
+            return;
+        }
+
+        if (state.item) {
+            trackBox.textContent =
+                "Now playing: " + state.item.name +
+                " — " +
+                state.item.artists.map(a => a.name).join(", ");
+        }
+
+        status("Playing — monitoring active");
+
+    } catch (error) {
+        status(error.message);
+    }
+}
+
+async function stopPlayer() {
+    clearInterval(monitor);
+    monitor = null;
+
+    try {
+        if (deviceId && accessToken) {
+            await api(
+                "/me/player/pause?device_id=" +
+                encodeURIComponent(deviceId),
+                "PUT"
+            );
+        }
+
+        status("Player stopped");
+
+    } catch (error) {
+        status("Monitoring stopped. " + error.message);
+    }
+}
+
+window.addEventListener("load", async () => {
+    try {
+        await exchangeCode();
+
+        if (accessToken) {
+            status("Connected to Spotify");
+        }
+    } catch (error) {
+        status(error.message);
+    }
+});
+</script>
+</body>
+</html>
